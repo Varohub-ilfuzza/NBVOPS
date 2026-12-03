@@ -4,6 +4,34 @@ Todos los cambios notables del proyecto. Formato: [vX.Y.Z] — YYYY-MM-DD
 
 ---
 
+## [v6.2.0] — 2026-12-03 (monitor de flota en el servidor)
+
+La vigilancia de la flota pasa a un Durable Object en el Worker (alarma cada minuto, cron `*/5` como vigilante), con un registro de vuelos común y una API con clave (`/api/salud`, `/api/registro`, `/api/parte`). El OPS cede los avisos al servidor mientras este está vivo. Se publica en modo `sombra` (no envía a Discord); el paso a `on` exige la observación de `deploy/DEPLOY.md` y el OK de Álvaro.
+
+### Añadido
+- `deploy/monitor.js`, `api.js` y `nbv-monitor-core.js` (excluidos de los estáticos en `.assetsignore` y copiados por `tools/release.js`); `wrangler.jsonc` declara `FLOTA`/`Monitor` (migración `v1`, SQLite), el cron y las variables `MONITOR` y `VA_PREFIX`.
+- Secretos `DISCORD_WEBHOOK` y `VA_KEY`, solo con `wrangler secret put`.
+- Mutantes X239 a X249 y pruebas de publicación.
+- Límite propio de 30/min por IP y ruta para `/api/registro` y `/api/parte` (binding `LIMITER_API` en `wrangler.jsonc`, espacio 1002); tope de 100 vuelos seguidos a la vez; `allowed_mentions` vacío en los envíos del servidor; el webhook debe ser `https:`; se podan los `aparcados` de más de 12 h.
+
+### Límites conocidos
+- Avisos marcados por un OPS durante el traspaso pueden perderse si el servidor muere o su webhook falla (hasta ~5 min); riesgo aceptado por Álvaro el 2026-12-01 y a revisar tras la observación en `sombra`.
+- Un reloj del PC desfasado minutos puede perder o duplicar avisos.
+- Partes con una hora fuera de [detección − 2 h, último visto + 2 h]: se descartan enteros.
+- Un TELEX enviado antes de que el servidor vea el vuelo se pierde; el combustible de los partes no tiene fuente.
+- Un OPS con otro webhook o prefijo que el servidor queda en silencio o duplicado (especificación, «Cesión en el OPS (Task 6): límites»).
+- Reutilización de filas abiertas 12 h y regla del avión aparcado; el resumen diario omite vuelos sin aterrizaje observado.
+- Sin resolver: un servidor que un OPS no ve vivo durante más de 150 s.
+- Un titular de la clave puede sobrescribir los datos de parte de otro piloto (clave compartida; diseño aceptado).
+- La primera sincronización de `/api/registro` descarga todo el registro (el cursor solo vive en memoria) y cuenta contra el cupo gratuito.
+- `/api/salud` es anónima y expone `mode`, `lastRun`, `version` y `fallo`; su caché de 30 s es por isolate.
+- Una pierna nueva desde el mismo aeropuerto que una cerrada, sin pasar por PREFLIGHT, puede perder su ruta dentro de la fila cerrada.
+- Las filas fundidas muestran solo las horas locales si el OPS tiene alguna hora local en `t`.
+- La fusión por destino trata un destino vacío como coincidente con cualquiera.
+- Al fusionar: el árbol principal tiene un cambio sin commitear en `deploy/.assetsignore` (líneas `.wrangler`).
+
+---
+
 ## [v6.1.0] — 2026-11-23 (rediseño visual)
 
 Cambio de imagen del ACARS Dispatch y del OPS Center con la sencillez de la web de una aerolínea: barra azul de la

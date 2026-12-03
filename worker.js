@@ -6,6 +6,8 @@
 // 5.3 (hardening, docs/HARDENING-ACARS.md): cabeceras de seguridad en la app (OWASP A02), redirecciones
 // revalidadas contra la lista blanca (A01/SSRF), solo GET/HEAD/POST, respuestas del proxy aisladas (nosniff +
 // CSP sandbox), errores sin detalles internos (A10) y registro estructurado sin datos sensibles (A09).
+import { handleApi } from './api.js'; // 6.2: API del monitor de flota
+export { Monitor } from './monitor.js'; // 6.2: Durable Object del monitor de flota
 const ALLOW_HOSTS = new Set([
   'aviationweather.gov', 'api.ivao.aero', 'www.hoppie.nl', 'www.simbrief.com',
   'discord.com', 'discordapp.com', 'operaciones.airnubeiro.es',
@@ -41,11 +43,11 @@ export const CONNECT_ALLOW = ["'self'", 'https://nbv-proxy.ilfuzza.workers.dev',
   'ws://localhost:2048', 'ws://127.0.0.1:2048'];
 export const CONNECT_POLICY = `connect-src ${CONNECT_ALLOW.join(' ')}; report-uri /__csp-report`;
 // 5.3.1 (P-02): límite de peticiones al proxy por IP (binding LIMITER de Cloudflare; sin él, no se limita)
-const RATE_KEY = request => request.headers.get('CF-Connecting-IP') || 'sin-ip';
+export const RATE_KEY = request => request.headers.get('CF-Connecting-IP') || 'sin-ip';
 // Lo que devuelve el proxy es un dato, nunca una página: no se interpreta ni se ejecuta en el origen del Worker
 const PROXY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'", 'Cache-Control': 'no-store' };
 
-function cors(origin) {
+export function cors(origin) {
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
@@ -53,6 +55,12 @@ function cors(origin) {
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
   };
+}
+// Origen que se puede atender (proxy y API), o null
+export function allowedOrigin(request) {
+  const self = new URL(request.url).origin;
+  const origin = request.headers.get('Origin') || (request.headers.get('Sec-Fetch-Site') === 'same-origin' ? self : '');
+  return ALLOWED_ORIGINS.includes(origin) || origin === self ? origin : null;
 }
 // Registro estructurado (Workers Logs): sin consulta (?…) ni cuerpos, que pueden llevar el logon de Hoppie o claves
 function audit(event, data) { try { console.log(JSON.stringify({ app: 'nbv-proxy', event, ...data })); } catch (e) { /* sin registro */ } }
@@ -95,18 +103,22 @@ async function cspReport(request) {
 }
 
 export default {
+  // 6.2: cron vigilante del monitor. Solo le pide al objeto que ponga su alarma si falta; la pasada la hace la alarma
+  async scheduled(controller, env) {
+    await env.FLOTA?.getByName('flota').fetch('https://flota/armar');
+  },
   async fetch(request, env) {
     const reqUrl = new URL(request.url);
     if (reqUrl.pathname === '/__csp-report' && request.method === 'POST') return cspReport(request);
+    const api = await handleApi(request, env, { now: Date.now() });
+    if (api) return api;
     // Sin ?url= → no es una petición de proxy: sirve la app (si el Worker tiene assets) con sus cabeceras de seguridad
     if (!reqUrl.searchParams.has('url')) {
       if (env && env.ASSETS) return withSecurityHeaders(await env.ASSETS.fetch(request), env);
       return new Response('AirNubeiro ACARS proxy: uso ?url=<destino>', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS } });
     }
-    const self = new URL(request.url).origin;
-    const sameOrigin = request.headers.get('Sec-Fetch-Site') === 'same-origin';
-    const origin = request.headers.get('Origin') || (sameOrigin ? self : '');
-    if (!ALLOWED_ORIGINS.includes(origin) && origin !== self) return deny(403, 'Origen no permitido', '', { badOrigin: request.headers.get('Origin') || null });
+    const origin = allowedOrigin(request);
+    if (origin === null) return deny(403, 'Origen no permitido', '', { badOrigin: request.headers.get('Origin') || null });
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(origin) });
     if (!METHODS.includes(request.method)) return deny(405, 'Método no permitido', origin, { method: request.method });
     if (env && env.LIMITER) {

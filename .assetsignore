@@ -1,4 +1,7 @@
 worker.js
+monitor.js
+api.js
+nbv-monitor-core.js
 wrangler.jsonc
 .assetsignore
 .git

@@ -8,7 +8,18 @@
   "observability": { "enabled": true },
   // 5.4.0 (C1): "enforce" (publicado) aplica connect-src; "report" = solo informe (Report-Only).
   // Vuelta atrás: poner "report" y redesplegar solo el Worker (docs: deploy/DEPLOY.md, «Vuelta atrás de la CSP»).
-  "vars": { "CSP_MODE": "enforce" },
+  // 6.2 (monitor de flota): MONITOR = off | sombra | on (sombra: vigila y registra, no envía a Discord). Empieza en sombra;
+  // pasar a "on" solo tras la observación de deploy/DEPLOY.md y con el OK de Álvaro. VA_PREFIX: prefijo de callsign de la VA.
+  // Secretos (nunca aquí): DISCORD_WEBHOOK y VA_KEY, con `wrangler secret put`.
+  "vars": { "CSP_MODE": "enforce", "MONITOR": "sombra", "VA_PREFIX": "NBV" },
+  // 6.2: un único Durable Object «flota» (SQLite). No se puede volver a un Worker sin la clase Monitor: ver DEPLOY.md
+  "durable_objects": { "bindings": [{ "name": "FLOTA", "class_name": "Monitor" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Monitor"] }],
+  // 6.2: el vigilante re-arma la alarma del objeto si falta (la pasada la hace la alarma, cada minuto)
+  "triggers": { "crons": ["*/5 * * * *"] },
   // 5.3.1 (P-02, OWASP A06 · CIS 13): máx. 240 peticiones/min por IP al proxy (env.LIMITER en worker.js)
-  "ratelimits": [{ "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 240, "period": 60 } }]
+  "ratelimits": [
+    { "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 240, "period": 60 } },
+    // 6.2: máx. 30/min por IP y ruta para /api/registro y /api/parte (cada una con su clave; el OPS consulta cada 60 s)
+    { "name": "LIMITER_API", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } }]
 }

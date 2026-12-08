@@ -5,12 +5,24 @@ import { allowedOrigin, cors, RATE_KEY } from './worker.js';
 
 const MAX_PARTE = 16 * 1024, KEY_MIN = 32, HORA = 3600000;
 const METODO = new Map([['/api/salud', 'GET'], ['/api/registro', 'GET'], ['/api/parte', 'POST']]);
+const REDES = ['ivao', 'vatsim']; // lista cerrada (seguridad B1): también la usa el cursor
 const ERRORES = { 404: 'No encontrado', 429: 'Demasiadas peticiones', 503: 'Servidor no disponible' };
 
 // Caché de salud (sin clave) en la memoria de cada isolate, para no gastar el cupo del objeto. Solo el cuerpo de un 200:
 // las cabeceras CORS son las de cada petición
 const SALUD_MS = 30000;
 export const saludCache = { at: 0, body: null };
+
+// Servida desde la caché, la antigüedad de cada red (redesEdad, calculada al pedirla al objeto) ha crecido lo que lleva guardada:
+// se le suma, para que el OPS no vea las redes más frescas de lo que están (solo los números no nulos; el resto no se toca)
+const conEdad = (body, edad) => {
+  if (!(edad > 0)) return body;
+  try {
+    const j = JSON.parse(body);
+    for (const k of Object.keys(j.redesEdad || {})) if (Number.isFinite(j.redesEdad[k])) j.redesEdad[k] += edad;
+    return JSON.stringify(j);
+  } catch { return body; }
+};
 
 const anota = (event, data) => console.log(JSON.stringify({ app: 'nbv-api', event, ...data }));
 const responde = (status, body, origin) => new Response(body, { status, headers: {
@@ -43,7 +55,7 @@ function parteValido(p, now) {
   const hora = v => Number.isFinite(v) && v >= now - 48 * HORA && v <= now + 5 * 60000;
   const horas = (v, campos, f) => solo(v, campos) && Object.values(v).every(f);
   return solo(p, ['v', 'red', 'cs', 'dep', 'det', 't', 'fuel', 'tech', 'msgs', 'telex'])
-    && p.v === 1 && p.red === 'ivao' && texto(p.cs, /^[A-Z0-9]{3,10}$/) && texto(p.dep, /^[A-Z0-9?]{4}$/) && hora(p.det)
+    && p.v === 1 && REDES.includes(p.red) && texto(p.cs, /^[A-Z0-9]{3,10}$/) && texto(p.dep, /^[A-Z0-9?]{4}$/) && hora(p.det)
     && opt(p.t, v => horas(v, ['out', 'off', 'on', 'in'], hora))
     && opt(p.fuel, v => horas(v, ['out', 'in'], natural))
     && opt(p.tech, v => solo(v, ['landing', 'defects'])
@@ -59,7 +71,7 @@ function parteValido(p, now) {
 // Cursor de /api/registro: solo estos tres parámetros pasan al objeto
 function cursor(q) {
   const desde = q.get('desde') ?? '0', red = q.get('desdeRed') ?? '', id = q.get('desdeId') ?? '';
-  return /^\d{1,15}$/.test(desde) && (red === '' || red === 'ivao') && id.length <= 64 ? new URLSearchParams({ desde, desdeRed: red, desdeId: id }) : null;
+  return /^\d{1,15}$/.test(desde) && (red === '' || REDES.includes(red)) && id.length <= 64 ? new URLSearchParams({ desde, desdeRed: red, desdeId: id }) : null;
 }
 
 /** Respuesta de la API, o null si la ruta no empieza por /api/ */
@@ -115,7 +127,7 @@ export async function handleApi(request, env, { now }) {
   }
 
   const salud = ruta === '/api/salud', edad = now - saludCache.at;
-  if (salud && saludCache.body !== null && edad >= 0 && edad < SALUD_MS) return responde(200, saludCache.body, origin);
+  if (salud && saludCache.body !== null && edad >= 0 && edad < SALUD_MS) return responde(200, conEdad(saludCache.body, edad), origin);
   try {
     const r = await env.FLOTA.getByName('flota').fetch(interna, init);
     if (salud && r.status === 200) {

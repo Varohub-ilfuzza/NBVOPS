@@ -10,8 +10,10 @@
   // Vuelta atrás: poner "report" y redesplegar solo el Worker (docs: deploy/DEPLOY.md, «Vuelta atrás de la CSP»).
   // 6.2 (monitor de flota): MONITOR = off | sombra | on (sombra: vigila y registra, no envía a Discord). Empieza en sombra;
   // pasar a "on" solo tras la observación de deploy/DEPLOY.md y con el OK de Álvaro. VA_PREFIX: prefijo de callsign de la VA.
+  // 6.3: REDES = "ivao" (por defecto) o "ivao,vatsim", con esa grafía exacta; vacío, desconocido o en mayúsculas equivale a "ivao". Con "ivao" no se pide nunca data.vatsim.net.
+  // Vuelta atrás solo para VATSIM: poner "ivao" y redesplegar.
   // Secretos (nunca aquí): DISCORD_WEBHOOK y VA_KEY, con `wrangler secret put`.
-  "vars": { "CSP_MODE": "enforce", "MONITOR": "sombra", "VA_PREFIX": "NBV" },
+  "vars": { "CSP_MODE": "enforce", "MONITOR": "sombra", "VA_PREFIX": "NBV", "REDES": "ivao" },
   // 6.2: un único Durable Object «flota» (SQLite). No se puede volver a un Worker sin la clase Monitor: ver DEPLOY.md
   "durable_objects": { "bindings": [{ "name": "FLOTA", "class_name": "Monitor" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Monitor"] }],

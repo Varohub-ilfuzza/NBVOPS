@@ -4,6 +4,63 @@ Todos los cambios notables del proyecto. Formato: [vX.Y.Z] — YYYY-MM-DD
 
 ---
 
+## [v6.3.0] — sin publicar
+
+La 6.3 añade VATSIM como segunda red de vuelos, junto a IVAO, en el OPS y en el servidor. SIGMET en ruta, ATIS y ATC de VATSIM y enlaces de NOTAM llegan también al ACARS. La variable `REDES` del repositorio deja el servidor en `ivao` (solo IVAO) hasta que el vuelo de prueba en VATSIM y la observación en `sombra` den el OK.
+
+### Añadido
+- **SIGMET en ruta** en ROUTE INFO y en Meteo, desde aviationweather.gov (`/api/data/sigmet`, mundial; la ruta anterior está obsoleta). Reconoce las áreas con varios polígonos y los SIGMET de un solo punto, mide la distancia a los lados del polígono y trata bien los que cruzan el antimeridiano. Muestra la banda de niveles, la validez con día (`031200/031600Z`), «(aún no vigente)» y «+N más» (máximo 5 líneas). Si la consulta falla sale «no disponible», distinto de «ninguno». Meteo tiene el tipo nuevo «SIGMET en ruta».
+- **ATIS y ATC de VATSIM** en Meteo («ATIS — VATSIM», «ATC — VATSIM») y en el Dispatch rápido («ATIS VATSIM», «ATC VATSIM»), con los datos del feed de VATSIM. Si el feed no tiene ATIS, sale el de Hoppie, rotulado «vía Hoppie». El texto se limpia antes de mostrarse: solo ASCII imprimible, sin `@`, enlaces ni comillas invertidas.
+- **Enlaces de NOTAM oficiales** en Meteo: ENAIRE (España) y OACI. La app no trae datos de NOTAM. Aviso: el ACARS es solo para simulación; los NOTAM reales pueden no coincidir con el escenario.
+- **OPS: «Seguir VATSIM»**, apagada por defecto. Con ella, los vuelos de VATSIM con el prefijo de la VA aparecen con su etiqueta de red en el dashboard, el registro, la tarjeta de Discord, el informe y el resumen diario (con desglose IVAO/VATSIM si hay vuelos de VATSIM).
+- **Vuelos de VATSIM**: «Desconectado de VATSIM» en el registro. Un feed caído o congelado (su hora no avanza más de 2 min) no marca los vuelos como desconectados. Si un mismo callsign aparece en IVAO y en VATSIM a la vez, el OPS avisa y sigue en una sola.
+- **Llegada deducida**: en un vuelo de VATSIM la llegada es siempre deducida, también cuando el suelo se confirma por coordenadas (una pausa en final corta daba antes una llegada confirmada que se enviaba sola y no podía deshacerse). Sus mensajes de llegada quedan **pendientes** hasta pulsar **«Enviar llegada»** en el OPS. La etiqueta «llegada (deducida)» sale en la tarjeta de Discord y en el informe, que espera al IN o a la salida de la red. Si la llegada aún no se ha enviado, puede volver atrás; la toma real posterior se registra. IVAO y FSUIPC no cambian. phpVMS confirma la llegada (no es deducida) solo si su LANDED (LDG, ARR, ONB, CMP) llega con la primera pasada en LANDED; si el feed de VATSIM la deduce antes, queda deducida. El informe de una llegada deducida también se cierra al pulsar «Enviar llegada» y cuando el mismo callsign abre una pierna nueva sin desconectarse. Con 10 o más pasadas de rodaje (en suelo con GS > 0; una pausa con GS 0 no suma, así que una pausa en final se sigue deshaciendo) la llegada deducida ya no se deshace: volver a despegar es otra pierna (umbral nuevo `LEG_RUN`; no había otro parecido, el de `DRV.GND_RUN` es 2 y confirma el suelo). La tabla AOC del OPS rotula `ALT…FT` y el rumbo con «M» en VATSIM. Si el feed solo trae `_D_ATIS`, ARR INFO dice «ATIS DE LLEGADA NO DISPONIBLE (SOLO D-ATIS)». El informe conserva la letra del plan (un plan A050 sale «A050», «ALT planificada», no «FL050»). Un SIGMET «de lado» con coordenadas se mide por ellas; «área según texto» solo sale sin coordenadas.
+- **WX BRIEF, ARR INFO, TRAFFIC y ROUTE INFO** de los vuelos de VATSIM usan datos de VATSIM. No llevan ATC ADVISORY. ROUTE INFO lista también GND y DEL del destino y, si no hay ninguno, dice «SIN ATC LOCALIZADO PARA <ICAO> (PUEDE HABER COBERTURA DE UN CTR)». ROUTE INFO y TRAFFIC —y el dashboard, el embed de Discord, el informe, el aviso de «perdido» y el registro del monitor— rotulan la altitud del feed como `ALT…FT` (no como FL) y el rumbo de VATSIM como magnético (`HDG…M`); con el destino sin coordenadas, ROUTE INFO no proyecta el corredor con ese rumbo. TRAFFIC y el ATIS de VATSIM del OPS indican la hora del feed (`feed 07:05Z`) y añaden «FEED DESACTUALIZADO» si tiene más de 2 min. TRAFFIC lista también GND y DEL y usa el mismo texto «SIN ATC LOCALIZADO…» que ROUTE INFO. Si el feed está al día y el destino solo tiene `_D_ATIS`, ARR INFO no rellena el ATIS con el VATATIS de Hoppie. ARR INFO usa el ATIS de llegada (`_A_ATIS` o `_ATIS`) y WX BRIEF el de salida (`_D_ATIS` o `_ATIS`).
+- **Servidor**: variable `REDES` (`ivao` o `ivao,vatsim`); una pasada por red; `/api/salud` con `redes` y `redesEdad`; partes y cursor por red; cesión por red; resumen diario de las dos redes (plazo hasta las 00:15Z).
+- **Coordenadas**: `APT_COORDS` con elevación y con LEGR, LEJR, LEMH y LERS (fuente aviationweather, 04-dic-2026). Las elevaciones de esos cuatro son las del AIP de ENAIRE (AD 2, consultado el 06-dic-2026): LEGR 1860, LEJR 93, LEMH 303 y LERS 233 ft.
+
+### Cambiado
+- **SIGMET (auditoría aeronáutica)**: un SIGMET de FIR sin geometría, de la FIR de origen o de destino (dos primeras letras del ICAO), ya no se descarta: sale rotulado «área según texto», de modo que ROUTE INFO y Meteo no dicen «ninguno» con un SIGMET de esa FIR en el feed. Los de geometría LINE se miden como polilínea sin cerrar, menos el margen «WI nn NM» o «WI nn KM» (con «APRX nn NM WID LINE», la mitad de la anchura); los «de lado» (N/E/S/W OF LINE o de una longitud, «E OF W00530») se conservan, rotulados «área según texto». Cada línea lleva el número de serie y el SIGMET anulado por un «CNL SIGMET <id>» de la misma FIR (emitido antes) sale CANCELADO; el aviso de anulación se rotula «CNL SIGMET <id>». Los anulados van al final de la lista y los sin geometría, delante (no quedan en «+N más»). Meteo dice «ninguno con área en el corredor (sin geometría: solo FIR …)» y no «ninguno» a secas. La velocidad de movimiento usa la unidad del texto (KT o KMH; sin ella, solo la dirección) y STNR sale solo si el texto lo lleva (dir «-» no basta). Por debajo de FL100 se respeta la forma del texto (FL080 se queda FL080; pies solo si el texto viene en pies) «FL050/080» da FL050/FL080, «TOP ABV FL400» se conserva y una base sin techo sale «ABV …».
+- **NOTAM**: el enlace de la OACI avisa de que su repositorio puede ir hasta 12 h atrasado.
+- **Conexiones**: `data.vatsim.net` entra en la lista de conexiones permitidas (`CONNECT_ALLOW` del Worker y `DIRECT_CORS` de la app). El feed de VATSIM no pasa por el proxy.
+- **Seguridad (Worker)**: el proxy solo admite destinos `https:`, también en las redirecciones; un destino `http://` da 403 y ninguna clave se añade a una petición sin cifrar.
+- **Seguridad (proxy local)**: si una redirección cambia de host o de esquema, `nbv-server.py` deja de enviar `X-Api-Key` y `Authorization`, como el Worker. El proxy local sigue admitiendo `http:` en los hosts de `NBV_ALLOW`.
+- **Seguridad (informes CSP)**: `/__csp-report` rechaza con 413 los cuerpos de más de 8 KB, por la cabecera `Content-Length` y también leyendo con tope cuando falta.
+- **Interno**: `vatHm` del ACARS se elimina; usa `NBV.vatsim.feedHm`.
+
+### Pruebas
+- Mutantes **X251–X413** (`tests/regressions.js`, líneas 705 a 877) y, de la auditoría aeronáutica, **X420–X445** (A1–A12, ronda 1) y **X446–X471** (B1–B13, ronda 2) y **X472–X480** (C1–C8, ronda 3) y **X481–X482** (D1, ronda 4; X338 actualizado al texto nuevo de ROUTE INFO) y **X483–X486** (auditoría del repositorio: Worker solo https, tope del informe CSP por cabecera y por lectura, cabeceras de clave en las redirecciones del proxy local).
+
+### Límites conocidos
+- **VS de la toma por FSUIPC: no incluida.** Depende de medir el offset en el simulador (V3), y la API del servidor no tiene el campo `land`. Por eso el informe no anuncia la VS de la toma en esta versión.
+- Las fases de VATSIM son **deducidas** del feed: hay margen de error en la subida y en la bajada. Las pruebas usan secuencias sintéticas hasta grabar un vuelo real en VATSIM.
+- Sin confirmar si la altitud del feed de VATSIM es verdadera o barométrica (depende del vuelo V6): ROUTE INFO, TRAFFIC, la tabla AOC, el dashboard, Discord, el informe, el aviso de «perdido» y el registro del monitor la muestran como `ALT…FT` sin decidirlo. El rumbo del feed es magnético y no se corrige (no hay declinación en el proyecto): por eso no se usa para el corredor.
+- Un aeropuerto del plan sin coordenadas cuenta como suelo por debajo de 10.000 ft a cualquier distancia. Una pausa baja puede dar una llegada deducida, con mensajes pendientes.
+- Un mismo callsign en IVAO y en VATSIM: el servidor sigue las dos redes y abre dos tarjetas; el OPS sigue solo una.
+- Un callsign de la VA suplantado en VATSIM entra en la flota y recibe TELEX automáticos, como en IVAO. Riesgo residual aceptado.
+- ROUTE INFO no marca «fuera de tu nivel» en los SIGMET. Los SIGMET nunca se ocultan.
+- El formato de validez y la cancelación (CNL) de los SIGMET no están verificados contra la OACI. Falta confirmar con un feed real que `seriesId` tiene el mismo formato que el número de «CNL SIGMET <id>» (la cancelación se empareja por FIR y serie, con el SIGMET emitido antes). El SIGMET anulado no se retira, se rotula CANCELADO.
+- Sin verificar con un feed real qué significa `dir` «-» en la API (se ignora; STNR solo si lo dice el texto), ni cómo redacta el Anexo 3 la anchura de un SIGMET de línea (se leen «WI nn NM/KM» y «APRX nn NM WID LINE»).
+- Sin verificar qué ATIS devuelve VATATIS de Hoppie (lista, salida o llegada): sigue rotulado «vía Hoppie» y solo se usa si el feed no trae ningún ATIS del aeropuerto.
+- SIGMET sin geometría: solo se admiten los de la FIR del origen o del destino (dos primeras letras del ICAO). Uno de otra FIR que cruce la ruta sin geometría no aparece. Los «de lado» (E OF LINE) con geom LINE no tienen área calculada: se muestran siempre que la línea caiga en el radio de consulta, aunque esté lejos del corredor, rotulados «área según texto»; los que la API da con polígono de área se miden por distancia.
+- Toda llegada de VATSIM (salvo la que confirma phpVMS con la primera pasada en LANDED) queda pendiente hasta «Enviar llegada» y su informe espera al IN, a ese botón, a una pierna nueva o a la salida de la red. Con 10 o más pasadas de rodaje (en suelo con GS > 0), un despegue posterior con el mismo plan deja el vuelo en LANDED (no hay aún reapertura de pierna con el mismo plan). Alternativa descartada: confirmar por coordenadas solo con la altitud cerca de la elevación, que depende de si la altitud del feed es barométrica.
+- Tras una llegada deducida con rodaje corto (menos de 10 pasadas con GS > 0, unos 7,5 min en el OPS y 10 en el servidor), si el piloto vuelve a despegar con el mismo plan, o presenta el plan nuevo ya en el aire, la llegada se deshace (se borra el ON). Depende del vuelo real (V6).
+- ROUTE INFO de VATSIM con el destino sin coordenadas no calcula el tramo ni lista SIGMET ni PIREP.
+- Los enlaces de ENAIRE y OACI aún no se han abierto a mano para comprobarlos.
+
+---
+
+## [v6.2.1] — 2026-12-06
+
+### Corregido
+- Barra de progreso del vuelo: sin avance de phpVMS el avión quedaba parado en el origen; ahora se calcula con la distancia que falta frente a la ortodrómica origen-destino (con aeropuertos sin coordenadas conocidas sigue en 0).
+- Al cargar el vuelo con FSUIPC conectado, unos segundos «en el aire» seguidos de tierra se tomaban como aterrizaje: el OPS daba el vuelo por LANDED (FSUIPC) antes de despegar, enviaba los mensajes de llegada, marcaba DESVÍO y completaba el registro. El aterrizaje del simulador (ON) exige ahora un despegue (OFF) observado o 2 min seguidos en el aire. Mutantes X500 y X501.
+
+### Límites conocidos
+- Si FSUIPC se reconecta en pleno vuelo y el avión aterriza en menos de 2 min, el aterrizaje no lo da el simulador sino IVAO (con su retraso).
+
+---
+
 ## [v6.2.0] — 2026-12-03 (monitor de flota en el servidor)
 
 La vigilancia de la flota pasa a un Durable Object en el Worker (alarma cada minuto, cron `*/5` como vigilante), con un registro de vuelos común y una API con clave (`/api/salud`, `/api/registro`, `/api/parte`). El OPS cede los avisos al servidor mientras este está vivo. Se publica en modo `sombra` (no envía a Discord); el paso a `on` exige la observación de `deploy/DEPLOY.md` y el OK de Álvaro.

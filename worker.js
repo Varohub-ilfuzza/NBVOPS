@@ -38,7 +38,7 @@ export const SECURITY_HEADERS = {
 // 5.4.0 (C1): el valor publicado es CSP_MODE=enforce: lo que no esté en esta lista se bloquea (y la app lo avisa: «Seguridad: csp-bloqueo»).
 // 5.4.1: sin orígenes http: (el servidor local no lo usa ninguna página servida por el Worker y la <meta> no admite http:).
 export const CONNECT_ALLOW = ["'self'", 'https://nbv-proxy.ilfuzza.workers.dev', 'https://www.hoppie.nl', 'https://api.ivao.aero',
-  'https://metar.vatsim.net', 'https://discord.com', 'https://discordapp.com', 'https://operaciones.airnubeiro.es', 'https://*.airnubeiro.es',
+  'https://metar.vatsim.net', 'https://data.vatsim.net', 'https://discord.com', 'https://discordapp.com', 'https://operaciones.airnubeiro.es', 'https://*.airnubeiro.es',
   'https://aviationweather.gov', 'https://www.simbrief.com', 'https://tgftp.nws.noaa.gov',
   'ws://localhost:2048', 'ws://127.0.0.1:2048'];
 export const CONNECT_POLICY = `connect-src ${CONNECT_ALLOW.join(' ')}; report-uri /__csp-report`;
@@ -68,7 +68,7 @@ const deny = (status, msg, origin, why = {}) => {
   audit('deny', { status, msg, origin: origin || null, ...why });
   return new Response(JSON.stringify({ error: msg }), { status, headers: { 'Content-Type': 'application/json', ...PROXY_HEADERS, ...(origin ? cors(origin) : {}) } });
 };
-const allowedTarget = u => ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password
+const allowedTarget = u => u.protocol === 'https:' && !u.username && !u.password
   && (ALLOW_HOSTS.has(u.hostname.toLowerCase()) || ALLOW_SUFFIXES.some(s => u.hostname.toLowerCase().endsWith(s)));
 const where = u => `${u.hostname}${u.pathname}`;
 
@@ -92,9 +92,15 @@ function withSecurityHeaders(resp, env) {
   return r;
 }
 // Informes de la política Report-Only: solo directiva y host bloqueado (sin rutas ni consultas), máx. 8 KB
+const MAX_CSP = 8192;
 async function cspReport(request) {
+  const tooBig = () => new Response(null, { status: 413, headers: { 'Cache-Control': 'no-store' } });
+  if (Number(request.headers.get('content-length')) > MAX_CSP) return tooBig();
   try {
-    const txt = (await request.text()).slice(0, 8192);
+    // Sin Content-Length (o con uno falso) se corta al pasar del tope: salir del bucle cancela el stream
+    const trozos = []; let leido = 0;
+    for await (const t of request.body ?? []) { if ((leido += t.byteLength) > MAX_CSP) return tooBig(); trozos.push(t); }
+    const txt = await new Blob(trozos).text();
     const r = JSON.parse(txt)['csp-report'] || {};
     let host = ''; try { host = new URL(r['blocked-uri']).host; } catch { host = String(r['blocked-uri'] || '').slice(0, 40); }
     audit('csp_report', { directive: String(r['violated-directive'] || r['effective-directive'] || '').slice(0, 40), host });

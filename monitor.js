@@ -4,8 +4,12 @@
 // Los registros nunca llevan URL, cuerpos, nombres ni callsigns: solo el evento, el tipo de error o el estado HTTP.
 import { createCore, VERSION } from './nbv-monitor-core.js';
 
-const FEED = 'https://api.ivao.aero/v2/tracker/whazzup';
-const RED = 'ivao'; // la única red de la 6.2; forma parte de la identidad de vuelos y filas
+const FEED = 'https://api.ivao.aero/v2/tracker/whazzup', FEED_VATSIM = 'https://data.vatsim.net/v3/vatsim-data.json';
+const TODAS = ['ivao', 'vatsim']; // lista cerrada de redes; la red forma parte de la identidad de vuelos y filas
+const MAX_FEED = 6e6, VATSIM_MS = 8000; // seguridad M4: tope de bytes del feed de VATSIM y su plazo
+const MAX_FEED_IVAO = 20e6; // shortcut: sin medir el whazzup en hora punta; medir en sombra y ajustar (el de IVAO no puede caerse por un tope de más)
+const TOTAL_MS = 55000; // tope de toda la pasada (feeds y envíos, contando el último envío), por debajo de los 60 s de la alarma
+const CONGELADO_MS = 2 * 60000; // la hora del feed de VATSIM sin avanzar más de esto entre pasadas: feed caído
 const MIN = 60000, HORA = 3600000, DIA = 24 * HORA;
 const SIN_PASADA_MS = 20 * MIN; // más sin una pasada correcta: se descartan los vuelos y la cola (nada atrasado)
 const COLA_MS = 20 * MIN; // un mensaje que lleve más en cola se descarta: un aviso caducado no sale tarde
@@ -41,6 +45,11 @@ function huella(s) {
   return `${(h >>> 0).toString(36)}.${s.length}`;
 }
 
+// 6.3: REDES = 'ivao,vatsim' (exacto) activa VATSIM; vacío, desconocido o en mayúsculas = solo IVAO (seguridad B4)
+export const redesOf = env => (env?.REDES === 'ivao,vatsim' ? TODAS : ['ivao']);
+// estado.aparcados: la clave de IVAO es el callsign (como en la 6.2); la de otra red, «red:callsign»
+const apKey = (red, cs) => (red === 'ivao' ? cs : `${red}:${cs}`);
+
 // Petición con plazo, que incluye leer el cuerpo. Sin temporizadores vivos al terminar: impedirían hibernar al objeto
 async function conPlazo(fetchFn, url, init, ms, lee) {
   const corte = new AbortController(), plazo = setTimeout(() => corte.abort(), ms);
@@ -48,15 +57,53 @@ async function conPlazo(fetchFn, url, init, ms, lee) {
 }
 const descarta = res => { res.body?.cancel().catch(() => {}); };
 
-// null = feed fallido (HTTP, red, plazo, JSON roto o sin pilotos): un fallo del feed no es una desconexión
-async function pilotosDelFeed(fetchFn) {
+// JSON del cuerpo con tope de bytes (M4): al pasarlo se cancela la descarga y la pasada de esa red se da por fallida.
+// El error lleva los bytes leídos (o declarados) para anotarlos: solo un número
+async function leeJson(res, max) {
+  const grande = bytes => Object.assign(new Error('feed demasiado grande'), { bytes });
+  const decl = Number(res.headers.get('content-length'));
+  if (decl > max) { descarta(res); throw grande(decl); }
+  const rd = res.body.getReader(), dec = new TextDecoder();
+  let n = 0, txt = '';
+  for (;;) {
+    const { done, value } = await rd.read();
+    if (done) break;
+    if ((n += value.byteLength) > max) { await rd.cancel().catch(() => {}); throw grande(n); }
+    txt += dec.decode(value, { stream: true });
+  }
+  return JSON.parse(txt + dec.decode());
+}
+const anotaGrande = (red, e) => { if (Number.isFinite(e?.bytes)) anota('feed_grande', { red, bytes: e.bytes }); };
+// Del feed solo se queda lo de la VA: lo demás se suelta antes de la siguiente descarga (memoria del objeto)
+const delaVa = (pilots, prefijo) => pilots.filter(p => String(p?.callsign || '').toUpperCase().startsWith(prefijo));
+
+// null = feed fallido (HTTP, red, plazo, JSON roto o sin pilotos): un fallo del feed no es una desconexión. Devuelve solo los pilotos de la VA
+async function pilotosDelFeed(fetchFn, prefijo) {
   try {
     return await conPlazo(fetchFn, FEED, { headers: { 'User-Agent': 'AirNubeiro-Monitor/1.0' } }, FEED_MS, async res => {
       if (!res.ok) { descarta(res); return null; }
-      const pilots = (await res.json())?.clients?.pilots;
-      return Array.isArray(pilots) && pilots.length ? pilots : null;
+      const pilots = (await leeJson(res, MAX_FEED_IVAO))?.clients?.pilots;
+      return Array.isArray(pilots) && pilots.length ? delaVa(pilots, prefijo) : null;
     });
-  } catch { return null; }
+  } catch (e) { anotaGrande('ivao', e); return null; }
+}
+
+// VATSIM: { pilots (crudos, solo los de la VA), updated (ms del update_timestamp o null) }; null = feed fallido (HTTP, tipo, red, plazo, tamaño, JSON o sin pilotos)
+async function feedVatsim(fetchFn, prefijo) {
+  try {
+    return await conPlazo(fetchFn, FEED_VATSIM, { headers: { 'User-Agent': 'AirNubeiro-Monitor/1.0' } }, VATSIM_MS, async res => {
+      if (!res.ok || !/json/i.test(res.headers.get('content-type') || '')) { descarta(res); return null; }
+      const raw = await leeJson(res, MAX_FEED), ts = Date.parse(String(raw?.general?.update_timestamp ?? '').replace(/(\.\d{3})\d+/, '$1')); // fracciones de 7 dígitos recortadas a ms (como NBV.vatsim)
+      return Array.isArray(raw?.pilots) && raw.pilots.length ? { pilots: delaVa(raw.pilots, prefijo), updated: Number.isFinite(ts) ? ts : null } : null;
+    });
+  } catch (e) { anotaGrande('vatsim', e); return null; }
+}
+
+// Feed congelado, como en el OPS: la hora del feed no avanza en más de 2 min entre pasadas (se mide con el reloj propio)
+function congelado(estado, ts, now) {
+  if (ts == null) return true; // sin hora legible el feed no se puede dar por vivo (como NBV.vatsim.stale)
+  if (estado.vatStamp?.ts !== ts) { estado.vatStamp = { ts, at: now }; return false; }
+  return now - estado.vatStamp.at > CONGELADO_MS;
 }
 
 // POST ?wait=true (mensaje nuevo) o PATCH /messages/{id}, conservando la query del webhook. status 0 = red, plazo o URL
@@ -75,16 +122,25 @@ async function envia(fetchFn, webhook, payload, msgId) {
   } catch { return { ok: false, status: 0 }; }
 }
 
+const sinVuelos = () => ({ ivao: {}, vatsim: {} });
+// estado.redes: última pasada correcta de cada red. Migración de la 6.2: sin «redes» (ivao = lastRun, vatsim null) ni «vatsim»;
+// un `flights` plano (callsign → vuelo) pasa a flights.ivao. Los callsigns van en mayúsculas: no chocan con «ivao»/«vatsim»
 function leeEstado(sql, now) {
   const r = sql.exec('SELECT json, lastRun FROM estado WHERE id = 1').toArray()[0];
-  const estado = r ? JSON.parse(r.json) : { flights: { [RED]: {} }, daily: null, pend: [], purgado: null };
-  if (r && now - r.lastRun > SIN_PASADA_MS) { estado.flights = { [RED]: {} }; estado.pend = []; delete estado.tarjetas; }
+  const estado = r ? JSON.parse(r.json) : { flights: sinVuelos(), redes: { ivao: null, vatsim: null }, daily: null, pend: [], purgado: null };
+  if (!estado.flights || typeof estado.flights !== 'object') estado.flights = {};
+  if (!('ivao' in estado.flights) && !('vatsim' in estado.flights)) estado.flights = { ivao: estado.flights, vatsim: {} };
+  for (const red of TODAS) estado.flights[red] ||= {};
+  estado.redes = { ivao: r?.lastRun ?? null, vatsim: null, ...estado.redes };
+  if (r && now - r.lastRun > SIN_PASADA_MS) { estado.flights = sinVuelos(); estado.pend = []; delete estado.tarjetas; }
+  // Una red sin pasada correcta en 20 min olvida sus vuelos (nada atrasado), aunque la otra siga viva
+  else for (const red of TODAS) if (estado.redes[red] != null && now - estado.redes[red] > SIN_PASADA_MS) estado.flights[red] = {};
   return estado;
 }
 
 // Filas que necesita la pasada, siempre por columnas con índice («+red» deja elegir el índice de la otra condición):
 // abiertas recientes, ON reciente, la de cada vuelo del estado (aunque lleve horas aparcado) y, para el resumen, las del día
-function carga(sql, now, flights, dia, partes, tarjetas) {
+function carga(sql, now, RED, flights, dia, partes, tarjetas) {
   const filas = new Map();
   const lee = (where, ...args) => {
     for (const r of sql.exec(`SELECT id, det, actualizado, abierta, aterrizaje, json FROM registro WHERE ${where}`, ...args).toArray()) filas.set(r.id, r);
@@ -105,7 +161,7 @@ function carga(sql, now, flights, dia, partes, tarjetas) {
 const sinLast = e => JSON.stringify({ ...e, last: 0 });
 // Escribe las filas nuevas y las que cambian algo distinto de «last»; solo con «last» distinto, cada REESCRIBE_MS.
 // En el UPDATE van únicamente las columnas que cambian: cada índice tocado cuenta como otra fila escrita
-function escribe(sql, filas, rows, at) {
+function escribe(sql, RED, filas, rows, at) {
   for (const e of rows) {
     e.red = RED;
     const json = JSON.stringify(e), old = filas.get(e.id);
@@ -123,14 +179,14 @@ function escribe(sql, filas, rows, at) {
 // Sin estado previo (tras un corte o tras salir del estado), un avión en tierra con el mismo plan y donde se vio por última vez
 // la última pierna ya completada de su callsign es esa misma pierna, ya registrada. Solo si se la vio hace menos de 12 h:
 // en la fila o, mientras siga ignorado, en estado.aparcados (así no hay que reescribir la fila ni caduca estando a la vista)
-function sigueAparcado(sql, estado, haversineNm, flt, now) {
+function sigueAparcado(sql, RED, estado, haversineNm, flt, now) {
   if (!flt.onGround) return false;
   const r = sql.exec('SELECT json FROM registro WHERE red = ? AND cs = ? ORDER BY det DESC LIMIT 1', RED, flt.callsign).toArray()[0];
   const e = r && JSON.parse(r.json);
   const sigue = !!e?.pos && e.st === 'completado' && e.dep === flt.dep && e.arr === flt.arr && e.eobt === flt.plannedDepTime
-    && now - Math.max(e.last, estado.aparcados?.[flt.callsign] || 0) < ABIERTA_MS
+    && now - Math.max(e.last, estado.aparcados?.[apKey(RED, flt.callsign)] || 0) < ABIERTA_MS
     && haversineNm(flt.lat, flt.lng, ...e.pos) <= APARCADO_NM;
-  if (sigue) (estado.aparcados ||= {})[flt.callsign] = now;
+  if (sigue) (estado.aparcados ||= {})[apKey(RED, flt.callsign)] = now;
   return sigue;
 }
 
@@ -139,13 +195,17 @@ function diaDelResumen(now) {
   const hoy = Math.floor(now / DIA) * DIA, ms = now - hoy;
   return ms >= DIA - MIN ? hoy : ms < 5 * MIN ? hoy - DIA : null;
 }
+// Con varias redes, el resumen que no salió en su ventana (p. ej. caen los dos feeds en la última pasada) tiene un plazo propio hasta las 00:15Z
+// y sale con las redes que haya (M2). Con una sola red no hay plazo extra: como en la 6.2
+const PLAZO_TARDE_MS = 15 * MIN;
+const diaTarde = now => { const hoy = Math.floor(now / DIA) * DIA, ms = now - hoy; return ms >= 5 * MIN && ms < PLAZO_TARDE_MS ? hoy - DIA : null; };
 const fecha = ms => new Date(ms).toISOString().slice(0, 10);
 
 // La pierna de un parte: mismo origen, detección a menos de 12 h y todas sus horas (OOOI y TELEX) dentro de la vida de la
 // fila; si casan varias, la de detección más cercana. Nunca «la última»: un parte retrasado no puede caer en la rotación siguiente
 function piernaDe(rows, p) {
   const horas = [...Object.values(p.t || {}), ...(p.telex || []).map(x => x.at)], lejos = e => Math.abs(e.t.det - p.det);
-  return rows.filter(e => e.cs === p.cs && e.dep === p.dep && lejos(e) < ABIERTA_MS && horas.every(h => h >= e.t.det - MARGEN_PARTE_MS && h <= e.last + MARGEN_PARTE_MS))
+  return rows.filter(e => (e.red || 'ivao') === p.red && e.cs === p.cs && e.dep === p.dep && lejos(e) < ABIERTA_MS && horas.every(h => h >= e.t.det - MARGEN_PARTE_MS && h <= e.last + MARGEN_PARTE_MS))
     .sort((a, b) => lejos(a) - lejos(b))[0];
 }
 
@@ -169,94 +229,125 @@ function aplicaParte(e, p) {
 
 /** Una pasada. storage es ctx.storage. Lanza solo si falla el almacenamiento o el núcleo */
 export async function tick(storage, env, { now, fetchFn = fetch, core = createCore }) {
-  const mode = effectiveMode(env), inicio = Date.now();
+  const mode = effectiveMode(env), inicio = Date.now(), redes = redesOf(env), prefijo = String(env.VA_PREFIX || 'NBV').toUpperCase();
   if (mode === 'off') return { ran: false, sent: 0, reason: 'off' };
-  const pilots = await pilotosDelFeed(fetchFn);
-  if (!pilots) { anota('feed_fallido'); return { ran: false, sent: 0, reason: 'feed' }; }
+  // Los feeds, uno tras otro (CPU y memoria del objeto). Un feed fallido no tiene pasada: su red no cambia en nada
+  const feeds = {};
+  for (const red of redes) {
+    if (red === 'vatsim') feeds.vatsim = await feedVatsim(fetchFn, prefijo);
+    else { const pilots = await pilotosDelFeed(fetchFn, prefijo); feeds.ivao = pilots && { pilots }; }
+    if (!feeds[red]) anota('feed_caido', { red });
+  }
+  if (!redes.some(r => feeds[r])) { anota('feed_fallido'); return { ran: false, sent: 0, reason: 'feed' }; }
+  const finFeeds = Date.now(); // los envíos cuentan desde aquí (H5); toda la pasada, desde «inicio»
 
   // Desde aquí y hasta guardar no hay ningún await: nada se intercala entre leer y escribir
-  const sql = storage.sql, estado = leeEstado(sql, now), flights = estado.flights[RED];
+  const sql = storage.sql, estado = leeEstado(sql, now);
+  if (feeds.vatsim && congelado(estado, feeds.vatsim.updated, now)) { feeds.vatsim = null; anota('feed_congelado', { red: 'vatsim' }); }
+  const ok = redes.filter(r => feeds[r]);
+  if (!ok.length) return { ran: false, sent: 0, reason: 'feed' };
   // aparcados solo vale 12 h: lo caducado se olvida
   for (const [cs, t] of Object.entries(estado.aparcados || {})) if (now - t >= ABIERTA_MS) delete estado.aparcados[cs];
   if (estado.aparcados && !Object.keys(estado.aparcados).length) delete estado.aparcados;
-  let dia = diaDelResumen(now);
+  // M1: una red que ya no se sigue (REDES de vuelta a «ivao») no deja marca ni vuelos en el estado
+  for (const red of TODAS) if (!redes.includes(red)) { estado.redes[red] = null; estado.flights[red] = {}; }
+  let dia = diaDelResumen(now) ?? (redes.length > 1 ? diaTarde(now) : null);
   if (dia != null && estado.daily === fecha(dia)) dia = null;
+  // El resumen junta las redes: espera a que todas tengan pasada, salvo en la última de la ventana (entonces sale con las que haya, avisándolo)
+  const sinRed = redes.filter(r => !ok.includes(r));
+  // «Última» según la alarma que viene de verdad (siguiente), no now + 1 min: una alarma retrasada no la adelanta (M2)
+  if (dia != null && sinRed.length && diaDelResumen(siguiente(now)) === dia) dia = null;
   // Solo se aplican y se borran las partes leídas aquí: las que lleguen durante un envío esperan a la pasada siguiente
-  const cola = sql.exec('SELECT n, recibido, json FROM partes ORDER BY n').toArray();
-  const partes = cola.filter(r => now - r.recibido <= PARTE_MS).map(r => JSON.parse(r.json));
+  const cola = sql.exec('SELECT n, recibido, json FROM partes ORDER BY n').toArray().map(r => ({ n: r.n, vigente: now - r.recibido <= PARTE_MS, p: JSON.parse(r.json) }));
+  const partes = cola.filter(r => r.vigente).map(r => r.p);
   // Tarjetas de piernas con un parte, pendientes de editar aunque su vuelo ya no esté en el estado: { id: desde cuándo }
   const tarjetas = Object.fromEntries(Object.entries(estado.tarjetas || {}).filter(([, desde]) => now - desde < ABIERTA_MS));
-  const filas = carga(sql, now, flights, dia, partes, Object.keys(tarjetas));
-  const { NBV, aptKnown, haversineNm } = core({ nbv_flightlog: `[${[...filas.values()].sort((a, b) => a.det - b.det).map(r => r.json).join(',')}]` });
-  NBV.APP = 'Servidor';
-  const log = NBV.flightLog, nuevos = [];
-  const alerta = (e, a) => {
-    // Con la fila ya despegada, un PREFLIGHT (reaparecido sin estado, en tierra lejos del destino) no es un retraso de salida
-    if (a.type === 'dep' && e.t.off && flights[e.cs]?.phase === 'PREFLIGHT') return;
-    // Una pierna cerrada ya no se retrasa: si vuelve al aire con el plan viejo, la ETA no es la suya
-    if ((a.type === 'dep' || a.type === 'arr') && e.st === 'completado') return;
-    if (log.claim(e.id, MARCA[a.type], now, { t: now, txt: a.text, ...(a.min != null ? { min: a.min } : {}) })) nuevos.push(NBV.dcMsg.dispatch(e, a));
-  };
-
-  // El mismo orden que scan() y opsDispatchTick
-  const prefijo = String(env.VA_PREFIX || 'NBV').toUpperCase();
-  const flota = pilots.filter(p => String(p?.callsign || '').toUpperCase().startsWith(prefijo));
-  for (const { cs } of NBV.opsLogic.offline(flights, new Set(flota.map(p => p.callsign.toUpperCase())), now)) {
-    const e = log.offline(cs, now), a = e && flights[cs] && NBV.dispatch.lost(flights[cs]);
-    if (a) alerta(e, a);
-  }
+  // Una pasada por red con feed válido, con su propio núcleo y sus filas cargadas por red
+  const pasadas = ok.map(red => {
+    const flights = estado.flights[red], filas = carga(sql, now, red, flights, dia, partes.filter(p => p.red === red), Object.keys(tarjetas));
+    const { NBV, aptKnown, haversineNm } = core({ nbv_flightlog: `[${[...filas.values()].sort((a, b) => a.det - b.det).map(r => r.json).join(',')}]` });
+    NBV.APP = 'Servidor';
+    return { red, flights, filas, NBV, aptKnown, haversineNm, log: NBV.flightLog };
+  });
+  const nuevos = []; // el mismo orden que scan() y opsDispatchTick
   let ignorados = 0;
-  for (const pilot of flota) {
-    const prev = flights[pilot.callsign.toUpperCase()] || null;
-    // Tope de vuelos a la vez: cualquier NBV... del feed entra en la flota, y los falsos no deben llenar filas y tarjetas
-    if (!prev && Object.keys(flights).length >= MAX_VUELOS) { ignorados++; continue; }
-    let { flt } = NBV.opsLogic.update(pilot, prev, { now, pv: null });
-    // Con la fila ya cerrada, en el aire con otro origen y sin pasar por PREFLIGHT (al despegar o con el plan cambiado en vuelo):
-    // es otra pierna y empieza de cero, con su fila
-    const fila = prev && log.rows().find(x => x.id === prev.logId);
-    if (fila?.st === 'completado' && flt.firstSeen === prev.firstSeen && flt.phase !== 'LANDED' && flt.dep !== fila.dep) ({ flt } = NBV.opsLogic.update(pilot, null, { now, pv: null }));
-    if (!prev && sigueAparcado(sql, estado, haversineNm, flt, now)) continue;
-    // El ON solo vale si una pasada reciente vio este vuelo en ruta o bajando; si no, no se sabe cuándo fue y no se pone
-    flt.onUnseen = !((prev?.phase === 'ENROUTE' || prev?.phase === 'DESCENT') && now - prev.lastSeen <= SIN_PASADA_MS);
-    flights[flt.callsign] = flt;
-    // decide() pone enrouteStart, que usa el retraso de salida. Aquí no se envía nada: sin generadores y con ROUTE INFO
-    // «cada 1e9 min» (en «smart» contaría en la fila unos ROUTE INFO que nadie ha enviado)
-    NBV.opsLogic.decide(flt, pilot, { now, riMode: 1e9, hasGen: () => false, wasSentRecently: () => false });
-    // La misma pierna sigue en su fila aunque sea una reutilizada, con otra hora de detección en el id
-    if (prev && prev.firstSeen === flt.firstSeen) flt.logId = prev.logId;
-    const e = log.track(flt, now);
-    flt.logId = e.id;
-    // La última hora de salida que ha dado el feed para esta ruta (planDep se queda con la primera, antes de una corrección)
-    if (flt.dep === e.dep && flt.arr === e.arr) e.eobt = pilot.flightPlan?.departureTime ?? null;
-    if (flt.phase === 'LANDED' && flt.onGround) e.pos = [+flt.lat.toFixed(3), +flt.lng.toFixed(3)];
-    for (const a of NBV.dispatch.evaluate(flt, now, { apt: aptKnown })) alerta(e, a);
+  for (const { red, flights, NBV, aptKnown, haversineNm, log } of pasadas) {
+    const alerta = (e, a) => {
+      // Con la fila ya despegada, un PREFLIGHT (reaparecido sin estado, en tierra lejos del destino) no es un retraso de salida
+      if (a.type === 'dep' && e.t.off && flights[e.cs]?.phase === 'PREFLIGHT') return;
+      // Una pierna cerrada ya no se retrasa: si vuelve al aire con el plan viejo, la ETA no es la suya
+      if ((a.type === 'dep' || a.type === 'arr') && e.st === 'completado') return;
+      if (log.claim(e.id, MARCA[a.type], now, { t: now, txt: a.text, ...(a.min != null ? { min: a.min } : {}) })) nuevos.push(NBV.dcMsg.dispatch(e, a));
+    };
+    // VATSIM: el feed ya trae solo los de la VA; por toPilot (valida y construye campo a campo; sin la opción apt: misma tabla que el OPS)
+    const flota = red === 'vatsim' ? feeds[red].pilots.map(p => NBV.vatsim.toPilot(p)).filter(Boolean) : feeds[red].pilots;
+    for (const { cs } of NBV.opsLogic.offline(flights, new Set(flota.map(p => p.callsign.toUpperCase())), now)) {
+      const e = log.offline(cs, now), a = e && flights[cs] && NBV.dispatch.lost(flights[cs]);
+      if (a) alerta(e, a);
+    }
+    for (const pilot of flota) {
+      const prev = flights[pilot.callsign.toUpperCase()] || null;
+      // Tope de vuelos a la vez (por red): cualquier NBV... del feed entra en la flota, y los falsos no deben llenar filas y tarjetas
+      if (!prev && Object.keys(flights).length >= MAX_VUELOS) { ignorados++; continue; }
+      let { flt } = NBV.opsLogic.update(pilot, prev, { now, pv: null });
+      // Con la fila ya cerrada, en el aire con otro origen y sin pasar por PREFLIGHT (al despegar o con el plan cambiado en vuelo):
+      // es otra pierna y empieza de cero, con su fila
+      const fila = prev && log.rows().find(x => x.id === prev.logId);
+      if (fila?.st === 'completado' && flt.firstSeen === prev.firstSeen && flt.phase !== 'LANDED' && flt.dep !== fila.dep) ({ flt } = NBV.opsLogic.update(pilot, null, { now, pv: null }));
+      flt.red = red;
+      if (!prev && sigueAparcado(sql, red, estado, haversineNm, flt, now)) continue;
+      // El ON solo vale si una pasada reciente vio este vuelo en ruta o bajando; si no, no se sabe cuándo fue y no se pone
+      flt.onUnseen = !((prev?.phase === 'ENROUTE' || prev?.phase === 'DESCENT') && now - prev.lastSeen <= SIN_PASADA_MS);
+      flights[flt.callsign] = flt;
+      // decide() pone enrouteStart, que usa el retraso de salida. Aquí no se envía nada: sin generadores y con ROUTE INFO
+      // «cada 1e9 min» (en «smart» contaría en la fila unos ROUTE INFO que nadie ha enviado)
+      NBV.opsLogic.decide(flt, pilot, { now, riMode: 1e9, hasGen: () => false, wasSentRecently: () => false });
+      // La misma pierna sigue en su fila aunque sea una reutilizada, con otra hora de detección en el id
+      if (prev && prev.firstSeen === flt.firstSeen) flt.logId = prev.logId;
+      const e = log.track(flt, now);
+      flt.logId = e.id;
+      // La última hora de salida que ha dado el feed para esta ruta (planDep se queda con la primera, antes de una corrección)
+      if (flt.dep === e.dep && flt.arr === e.arr) e.eobt = pilot.flightPlan?.departureTime ?? null;
+      // Solo con la posición del piloto finita: flt.lat/lng valen 0 si falta (safeNum) y dejarían [0, 0] (revisor B4)
+      const lt = pilot.lastTrack;
+      if (flt.phase === 'LANDED' && flt.onGround && Number.isFinite(lt?.latitude) && Number.isFinite(lt?.longitude)) e.pos = [+flt.lat.toFixed(3), +flt.lng.toFixed(3)];
+      for (const a of NBV.dispatch.evaluate(flt, now, { apt: aptKnown })) alerta(e, a);
+    }
+    // Partes del OPS, ya con las filas de esta pasada (piernaDe filtra por red)
+    for (const parte of partes) {
+      try {
+        const e = piernaDe(log.rows(), parte);
+        if (!e) continue; // ninguna pierna casa: se descarta
+        const on = aplicaParte(e, parte);
+        if (on != null) {
+          NBV.opsLogic.simLanding(Object.values(flights).find(f => f.logId === e.id), { type: 'ON', t: on });
+          e.st = 'completado';
+        }
+        if (mode === 'on' && e.dcMsg && !e.dcGone) tarjetas[e.id] = now;
+      } catch (err) { anota('parte_fallido', { error: String(err?.name || 'Error') }); }
+    }
+    // Informe de fin de vuelo, como opsReportTick
+    for (const e of [...log.rows()]) {
+      if (e.reportAt || !e.t?.on || now - e.t.on >= ON_MS) continue;
+      try {
+        const informe = NBV.flightReport.build(e, NBV.acProfiles.get(e.ac), now);
+        if (informe.complete && log.claim(e.id, 'reportAt', now)) nuevos.push(NBV.dcMsg.report(e, informe));
+      } catch (err) { anota('informe_fallido', { error: String(err?.name || 'Error') }); }
+    }
+    estado.redes[red] = now;
   }
   if (ignorados) anota('vuelos_ignorados', { n: ignorados, tope: MAX_VUELOS });
-  // Partes del OPS, ya con las filas de esta pasada
-  for (const parte of partes) {
-    try {
-      const e = piernaDe(log.rows(), parte);
-      if (!e) continue; // ninguna pierna casa: se descarta
-      const on = aplicaParte(e, parte);
-      if (on != null) {
-        NBV.opsLogic.simLanding(Object.values(flights).find(f => f.logId === e.id), { type: 'ON', t: on });
-        e.st = 'completado';
-      }
-      if (mode === 'on' && e.dcMsg && !e.dcGone) tarjetas[e.id] = now;
-    } catch (err) { anota('parte_fallido', { error: String(err?.name || 'Error') }); }
-  }
-  // Informe de fin de vuelo, como opsReportTick
-  for (const e of [...log.rows()]) {
-    if (e.reportAt || !e.t?.on || now - e.t.on >= ON_MS) continue;
-    try {
-      const informe = NBV.flightReport.build(e, NBV.acProfiles.get(e.ac), now);
-      if (informe.complete && log.claim(e.id, 'reportAt', now)) nuevos.push(NBV.dcMsg.report(e, informe));
-    } catch (err) { anota('informe_fallido', { error: String(err?.name || 'Error') }); }
-  }
-  // Resumen diario, como opsDailyTick
+  // Resumen diario, como opsDailyTick, con las filas de todas las redes
   if (dia != null) {
-    const resumen = NBV.dispatch.daySummary(log.dayRows(dia, now), dia);
-    if (resumen.lines.length) nuevos.push(NBV.dcMsg.daily(resumen));
+    // De la red sin pasada se usan sus filas del día ya guardadas (B3): el resumen es completo con lo último que se sabe de ella
+    const guardadas = sinRed.flatMap(red => {
+      const filas = carga(sql, now, red, {}, dia, [], []);
+      return core({ nbv_flightlog: `[${[...filas.values()].sort((a, b) => a.det - b.det).map(x => x.json).join(',')}]` }).NBV.flightLog.dayRows(dia, now);
+    });
+    const resumen = pasadas[0].NBV.dispatch.daySummary([...pasadas.flatMap(P => P.log.dayRows(dia, now)), ...guardadas], dia);
+    if (sinRed.length) resumen.text += `
+⚠ ${sinRed.map(x => x.toUpperCase()).join(' y ')} sin pasada en este momento: se incluyen sus últimos vuelos conocidos`;
+    if (resumen.lines.length) nuevos.push(pasadas[0].NBV.dcMsg.daily(resumen));
     estado.daily = fecha(dia);
   }
   // En sombra todo queda marcado como cubierto y no hay cola: al pasar a «on» no sale nada atrasado.
@@ -273,20 +364,23 @@ export async function tick(storage, env, { now, fetchFn = fetch, core = createCo
       const ultimo = sql.exec('SELECT MAX(actualizado) AS n FROM registro').toArray()[0].n;
       const at = Math.max(now + (Date.now() - inicio), (ultimo || 0) + 1);
       antes?.();
-      escribe(sql, filas, [...log.rows()], at);
+      for (const P of pasadas) escribe(sql, P.red, P.filas, [...P.log.rows()], at);
       sql.exec('INSERT INTO estado (id, json, lastRun) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, lastRun = excluded.lastRun', JSON.stringify(estado), now);
     });
     await storage.sync();
   };
   await guarda(() => {
-    if (cola.length) sql.exec('DELETE FROM partes WHERE n <= ?', cola.at(-1).n);
+    // Las partes de una red sin pasada esperan a la siguiente (salvo las caducadas)
+    // Salvo las de una red sin pasada reciente o que ya no se sigue: esas se borran (si no, llenarían el cupo de las demás)
+    const viva = red => redes.includes(red) && now - (estado.redes[red] ?? -Infinity) <= SIN_PASADA_MS;
+    for (const r of cola) if (!r.vigente || ok.includes(r.p.red) || !viva(r.p.red)) sql.exec('DELETE FROM partes WHERE n = ?', r.n);
     if (estado.purgado === fecha(now)) return;
     sql.exec('DELETE FROM registro WHERE det < ?', now - CADUCA_MS);
     estado.purgado = fecha(now);
   });
 
   let sent = 0, frenado = false; // frenado: 429 o webhook rechazado; como mucho un intento rechazado por pasada
-  const puede = () => !frenado && sent < MAX_ENVIOS && Date.now() - inicio < ENVIOS_HASTA_MS;
+  const puede = () => !frenado && sent < MAX_ENVIOS && Date.now() - finFeeds < ENVIOS_HASTA_MS && Date.now() - inicio < TOTAL_MS - ENVIO_MS; // un envío empezado aquí dura como mucho ENVIO_MS: la pasada no pasa de TOTAL_MS
   const manda = async (payload, msgId) => {
     sent++;
     const r = await envia(fetchFn, env.DISCORD_WEBHOOK, payload, msgId);
@@ -309,13 +403,16 @@ export async function tick(storage, env, { now, fetchFn = fetch, core = createCo
       if (r.reintenta || estado.fallo !== fallo) await guarda();
     }
     // Tarjeta viva de cada vuelo y, después, las de piernas con un parte que ya no están en el estado (solo se editan)
-    const porId = new Map(log.rows().map(e => [e.id, e]));
-    const vivas = Object.values(flights).map(flt => [porId.get(flt.logId), flt]), enEstado = new Set(vivas.map(([e]) => e?.id));
-    for (const id of Object.keys(tarjetas)) {
-      const e = porId.get(id);
-      if (e && !enEstado.has(id)) vivas.push([e, { phase: e.st === 'completado' ? 'LANDED' : e.t.dsc ? 'DESCENT' : e.t.off ? 'ENROUTE' : 'PREFLIGHT' }]);
+    const vivas = [];
+    for (const { flights, log, NBV } of pasadas) {
+      const porId = new Map(log.rows().map(e => [e.id, e])), enEstado = new Set();
+      for (const flt of Object.values(flights)) { vivas.push([porId.get(flt.logId), flt, NBV]); enEstado.add(flt.logId); }
+      for (const id of Object.keys(tarjetas)) {
+        const e = porId.get(id);
+        if (e && !enEstado.has(id)) vivas.push([e, { phase: e.st === 'completado' ? 'LANDED' : e.t.dsc ? 'DESCENT' : e.t.off ? 'ENROUTE' : 'PREFLIGHT' }, NBV]);
+      }
     }
-    for (const [e, flt] of vivas) {
+    for (const [e, flt, NBV] of vivas) {
       if (!puede()) break;
       if (!e || e.dcGone || (e.dcAt && !e.dcMsg)) continue; // dcAt sin id: el POST se perdió y no se repite
       // Los TELEX que guarde la fila mandan sobre los del estado
@@ -348,8 +445,14 @@ export class Monitor {
 
   salud() {
     const r = this.ctx.storage.sql.exec('SELECT json, lastRun FROM estado WHERE id = 1').toArray()[0];
-    const mode = effectiveMode(this.env), fallo = (mode === 'on' && r && JSON.parse(r.json).fallo) || null;
-    return Response.json({ mode, lastRun: r?.lastRun ?? null, version: VERSION, fallo });
+    const mode = effectiveMode(this.env), estado = r && JSON.parse(r.json), fallo = (mode === 'on' && estado?.fallo) || null;
+    // Solo marcas de tiempo de la última pasada correcta de cada red, nunca mensajes de error (seguridad B1). La 6.2 no guardaba «redes»: ivao = lastRun
+    const seguidas = redesOf(this.env); // M1: una red que ya no se sigue no se publica, aunque el estado aún tenga su marca
+    const marca = red => { const t = estado?.redes?.[red] ?? (red === 'ivao' ? r?.lastRun : null); return seguidas.includes(red) && Number.isFinite(t) ? t : null; };
+    const redes = { ivao: marca('ivao'), vatsim: marca('vatsim') }, now = Date.now();
+    // Antigüedad calculada aquí: el OPS no tiene que fiarse de su reloj (H9). lastRun = la de IVAO (compatibilidad con el OPS 6.2)
+    const redesEdad = { ivao: redes.ivao == null ? null : Math.max(0, now - redes.ivao), vatsim: redes.vatsim == null ? null : Math.max(0, now - redes.vatsim) };
+    return Response.json({ mode, lastRun: redes.ivao, redes, redesEdad, version: VERSION, fallo });
   }
 
   // El JSON guardado se concatena tal cual, sin volver a leerlo. Se pide una fila de más para saber si queda otra página
@@ -365,10 +468,12 @@ export class Monitor {
   parte(json) {
     const sql = this.ctx.storage.sql, { red, cs } = JSON.parse(json), now = Date.now();
     const r = sql.exec('SELECT json FROM estado WHERE id = 1').toArray()[0], estado = r ? JSON.parse(r.json) : null;
-    const visto = !!estado?.flights?.[red]?.[cs] || now - (estado?.aparcados?.[cs] || 0) < ABIERTA_MS
+    if (!redesOf(this.env).includes(red)) return new Response(null, { status: 404 }); // una red que no se sigue no tiene vuelos que reciban partes
+    const visto = !!estado?.flights?.[red]?.[cs] || now - (estado?.aparcados?.[apKey(red, cs)] || 0) < ABIERTA_MS
       || sql.exec('SELECT 1 FROM registro WHERE red = ? AND cs = ? AND actualizado >= ? LIMIT 1', red, cs, now - ABIERTA_MS).toArray().length > 0;
     if (!visto) return new Response(null, { status: 404 });
-    if (sql.exec('SELECT COUNT(*) AS n FROM partes').toArray()[0].n >= MAX_PARTES) return new Response(null, { status: 429 });
+    // El cupo es por red: los partes de una no dejan sin sitio a los de la otra
+    if (sql.exec("SELECT COUNT(*) AS n FROM partes WHERE json_extract(json, '$.red') = ?", red).toArray()[0].n >= MAX_PARTES) return new Response(null, { status: 429 });
     sql.exec('INSERT INTO partes (cs, recibido, json) VALUES (?, ?, ?)', cs, now, json);
     return Response.json({ ok: true }, { status: 202 });
   }

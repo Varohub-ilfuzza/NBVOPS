@@ -4,7 +4,7 @@ Todos los cambios notables del proyecto. Formato: [vX.Y.Z] — YYYY-MM-DD
 
 ---
 
-## [v6.3.0] — sin publicar
+## [v6.3.0] — 2026-12-08
 
 La 6.3 añade VATSIM como segunda red de vuelos, junto a IVAO, en el OPS y en el servidor. SIGMET en ruta, ATIS y ATC de VATSIM y enlaces de NOTAM llegan también al ACARS. La variable `REDES` del repositorio deja el servidor en `ivao` (solo IVAO) hasta que el vuelo de prueba en VATSIM y la observación en `sombra` den el OK.
 
